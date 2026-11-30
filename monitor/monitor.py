@@ -90,6 +90,7 @@ def main(argv=None):
 
     meta = {
         "pid": a.pid,
+        "pid_create_time": proc.create_time(),
         "interval_s": a.interval,
         "devices": devices,
         "size_dir": size_dir,
@@ -128,6 +129,10 @@ def main(argv=None):
         # Device and process counters first and back to back: they are the
         # ones used for amplification, so their timestamps should be tightest.
         devs = be.read_devices(devices)
+        # is_running() compares the pid's creation time with the one psutil
+        # recorded at startup, so a reused pid is never mistaken for the harness.
+        if pid_alive and not proc.is_running():
+            pid_alive = False
         pio = be.read_process(a.pid) if pid_alive else None
         cpu = None
         if pio is not None:

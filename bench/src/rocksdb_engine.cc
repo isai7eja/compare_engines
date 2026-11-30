@@ -7,6 +7,8 @@
 // for ticker strings. Ticker names are resolved at runtime via TickersNameMap,
 // so a renamed ticker fails loudly at open() instead of reporting zeros.
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -308,12 +310,22 @@ class RocksEngine final : public Engine {
 
   std::string version() const override { return rdb::GetRocksVersionAsString(true); }
 
-  std::string settle(double timeout_s) override {
+  std::string settle(double timeout_s, const std::atomic<bool>& stop) override {
+    // WaitForCompact in 1 s slices (Status::TimedOut per slice, verified in
+    // options.h) so a stop request is honoured within ~1 s. A single long
+    // wait would ignore SIGTERM and get the run SIGKILLed with no summary.
     rdb::WaitForCompactOptions w;
     w.flush = true;  // flush memtables first so the tree is in its final shape
-    w.timeout = std::chrono::microseconds(static_cast<int64_t>(timeout_s * 1e6));
-    rdb::Status s = db_->WaitForCompact(w);
-    return s.ok() ? "WaitForCompact ok" : "WaitForCompact: " + s.ToString();
+    w.timeout = std::chrono::microseconds(1000000);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::microseconds(static_cast<int64_t>(timeout_s * 1e6));
+    for (int slices = 1;; ++slices) {
+      rdb::Status s = db_->WaitForCompact(w);
+      if (s.ok()) return "WaitForCompact ok after " + std::to_string(slices) + " slice(s)";
+      if (!s.IsTimedOut()) return "WaitForCompact: " + s.ToString();
+      if (stop.load()) return "interrupted by stop request";
+      if (std::chrono::steady_clock::now() >= deadline) return "timed out after " + std::to_string(timeout_s) + " s";
+    }
   }
 
   void save_artifacts(const std::string& out_dir) override {

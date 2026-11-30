@@ -6,7 +6,7 @@ This project compares RocksDB 11.13.2 (LSM) and LMDB 1.0.3 (copy-on-write B+tree
 
 **This repo is collection only.** It produces complete raw logs, and analysis is written later from `analysis/README.md` (the data dictionary). Final runs happen once, on paid Azure Lsv3 hardware, so collection correctness matters more than anything else.
 
-Read `README.md` for the design and its confounds, `SETUP.md` for installation and the pre-run checklist, and `analysis/README.md` for every file, column and formula. `carryover.md` has background on how DDIA-level concepts are understood so far.
+Read `README.md` for the design and its confounds, `SETUP.md` for installation and the pre-run checklist, and `analysis/README.md` for every file, column and formula. The user's learning notes (`carryover.md`) are kept outside this repo.
 
 ## How to work with the user
 

@@ -44,6 +44,7 @@ def writer(path, total, block, sync_every, gate):
     sees the final counter values."""
     buf = os.urandom(block)  # incompressible
     wait_gate(gate)
+    start_ms = now_ms()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     written = since = 0
     while written < total:
@@ -55,7 +56,7 @@ def writer(path, total, block, sync_every, gate):
             since = 0
     full_sync(fd)
     os.close(fd)
-    print(json.dumps({"written": written, "end_epoch_ms": now_ms()}), flush=True)
+    print(json.dumps({"written": written, "start_epoch_ms": start_ms, "end_epoch_ms": now_ms()}), flush=True)
     time.sleep(float(os.environ.get("CAL_LINGER_S", "3")))
 
 
@@ -125,22 +126,32 @@ def device_bytes(row, field):
     return int(row["bytes_" + ("written" if field == "written" else "read")])  # macOS ioreg
 
 
-def integrate(rows, dev, field):
-    """Per-interval MB/s using ACTUAL timestamp deltas, integrated back over
-    time. Must equal the plain cumulative delta; checks the analysis formula
-    and catches non-monotonic counters."""
+def device_delta(rows, dev, field):
+    """Cumulative delta over the whole monitored period; fails on bad rows."""
+    rs = [r for r in rows if r["device"] == dev]
+    for a, b in zip(rs, rs[1:]):
+        if int(b["epoch_ms"]) <= int(a["epoch_ms"]):
+            raise SystemExit("calibrate: non-increasing timestamps in monitor_device.csv")
+        if device_bytes(b, field) < device_bytes(a, field):
+            raise SystemExit("calibrate: device counter decreased (wrap/reset?)")
+    return device_bytes(rs[-1], field) - device_bytes(rs[0], field)
+
+
+def windowed_integral(rows, dev, field, t0_ms, t1_ms):
+    """Integrate per-interval bandwidth (Δbytes / actual Δt) over the WRITER's
+    own active window [t0, t1] (writer clock), weighting partial intervals by
+    overlap and assuming uniform rate inside an interval -- exactly what
+    analysis does when it slices a series by harness timestamps. Compared with
+    the known byte count this tests clock alignment between processes and the
+    rate formula; the error is reported (sampling smear makes it non-zero)."""
     rs = [r for r in rows if r["device"] == dev]
     total = 0.0
     for a, b in zip(rs, rs[1:]):
-        dt = (int(b["epoch_ms"]) - int(a["epoch_ms"])) / 1000.0
-        if dt <= 0:
-            raise SystemExit("calibrate: non-increasing timestamps in monitor_device.csv")
-        d = device_bytes(b, field) - device_bytes(a, field)
-        if d < 0:
-            raise SystemExit("calibrate: device counter decreased (wrap/reset?)")
-        rate = d / dt
-        total += rate * dt
-    return total, device_bytes(rs[-1], field) - device_bytes(rs[0], field)
+        ta, tb = int(a["epoch_ms"]), int(b["epoch_ms"])
+        rate = (device_bytes(b, field) - device_bytes(a, field)) / ((tb - ta) / 1000.0)
+        overlap = max(0, min(tb, t1_ms) - max(ta, t0_ms)) / 1000.0
+        total += rate * overlap
+    return total
 
 
 def proc_delta(rows, field):
@@ -200,12 +211,15 @@ def main():
             elif not ok:
                 failures.append(f"process write counter off by {err:+.2%}")
         for dev in sorted({r["device"] for r in drows}):
-            integ, cum = integrate(drows, dev, "written")
+            cum = device_delta(drows, dev, "written")
+            integ = windowed_integral(drows, dev, "written", w["start_epoch_ms"], w["end_epoch_ms"])
             ratio = cum / total
             ok = cum > 0 and DEV_LOW <= ratio <= DEV_HIGH
             res["checks"][f"device_write[{dev}]"] = {
-                "delta_bytes": cum, "integrated_bytes": integ, "integration_error_bytes": integ - cum,
-                "ratio": ratio, "tolerance": [DEV_LOW, DEV_HIGH], "pass": ok}
+                "delta_bytes": cum, "ratio": ratio, "tolerance": [DEV_LOW, DEV_HIGH], "pass": ok,
+                "bandwidth_integrated_over_writer_window_bytes": integ,
+                "bandwidth_integration_rel_error": integ / total - 1,
+                "bandwidth_integration_note": "reported, not gated: 1-s sampling smears the window edges"}
             if cum == 0:
                 failures.append(f"device counter for {dev} did not move")
             elif not ok:
@@ -220,7 +234,7 @@ def main():
                 pdelta, pkey = proc_delta(prows, "read")
                 rd["process"] = {"counter": pkey, "delta_bytes": pdelta, "ratio": pdelta / total}
             for dev in sorted({x["device"] for x in drows}):
-                _, cum = integrate(drows, dev, "read")
+                cum = device_delta(drows, dev, "read")
                 rd[f"device[{dev}]"] = {"delta_bytes": cum, "ratio": cum / total}
             # Reads are a WARNING only: cache bypass is best-effort.
             rd["note"] = "warn-only: page-cache bypass is best effort; ratio << 1 means reads were served from cache"

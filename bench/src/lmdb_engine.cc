@@ -1,12 +1,18 @@
 // LMDB adapter (copy-on-write B+tree). Names verified against LMDB 1.0.3
 // lmdb.h and libraries/liblmdb/mdb.c.
 //
-// Durability mapping (verified in mdb.c, mdb_env_sync0):
-//   durable=true  -> no MDB_NOSYNC, no MDB_NOMETASYNC. Each mdb_txn_commit syncs
-//                    data pages, then writes and syncs the meta page (two syncs).
-//                    Sync primitive: fcntl(F_FULLFSYNC) on macOS (MDB_FDATASYNC is
-//                    defined to that under __APPLE__); fdatasync() on Linux
-//                    (fsync() if the ext3/ext4 kernel is older than 3.6).
+// Durability mapping (verified in mdb.c: mdb_env_sync0, mdb_env_write_meta,
+// MDB_O_META):
+//   durable=true  -> no MDB_NOSYNC, no MDB_NOMETASYNC. Each mdb_txn_commit has
+//                    two durable points:
+//                    1. data pages: MDB_FDATASYNC(me_fd) = fdatasync() on Linux
+//                       (fsync() on ext3/ext4 with kernel < 3.6), fcntl(F_FULLFSYNC)
+//                       on macOS;
+//                    2. meta page: pwrite() to me_mfd, a second fd on the same
+//                       file opened O_WRONLY|O_DSYNC, so the write itself is
+//                       durable and there is NO second fdatasync on Linux. On
+//                       macOS an explicit F_FULLFSYNC follows (O_DSYNC there does
+//                       not flush the drive cache).
 //   durable=false -> MDB_NOSYNC (commits are not flushed; the OS writes back).
 //   MDB_NOMETASYNC is rejected when durable=true: it can lose the last commit
 //   on crash, which is weaker than RocksDB's synced WAL.
@@ -38,6 +44,7 @@ const std::vector<std::string> kOptionKeys = {
     "no_readahead",    // MDB_NORDAHEAD: madvise(MADV_RANDOM) on the map
     "write_map",       // MDB_WRITEMAP (default false: writes go through pwrite)
     "no_meta_sync",    // MDB_NOMETASYNC (rejected when durable)
+    "max_readers",     // reader-table slots (worker read txn + stats thread need 2)
 };
 
 class LmdbEngine final : public Engine {
@@ -48,6 +55,8 @@ class LmdbEngine final : public Engine {
     durable_ = p.durable;
     dir_ = p.dir;
     map_size_ = o.at("map_size_bytes").get<uint64_t>();
+    max_readers_ = o.at("max_readers").get<unsigned int>();
+    if (max_readers_ < 4) throw EngineError("lmdb.max_readers must be >= 4 (worker + stats thread + headroom)");
     // B+tree pages are partly empty after random inserts (~50-70% fill), so
     // require head-room over the logical dataset.
     if (p.expected_dataset_bytes && map_size_ < p.expected_dataset_bytes * 2)
@@ -67,7 +76,7 @@ class LmdbEngine final : public Engine {
     fs::create_directories(dir_);
     check(mdb_env_create(&env_), "env_create");
     check(mdb_env_set_mapsize(env_, map_size_), "set_mapsize");
-    check(mdb_env_set_maxreaders(env_, 16), "set_maxreaders");
+    check(mdb_env_set_maxreaders(env_, max_readers_), "set_maxreaders");
     check(mdb_env_open(env_, dir_.c_str(), flags_, 0644), "env_open");
 
     MDB_txn* txn = nullptr;
@@ -182,17 +191,22 @@ class LmdbEngine final : public Engine {
     j["MDB_NOTLS"] = (f & MDB_NOTLS) != 0;
     j["MDB_NORDAHEAD"] = (f & MDB_NORDAHEAD) != 0;
     j["map_size_bytes"] = map_size_;
+    unsigned int mr = 0;
+    mdb_env_get_maxreaders(env_, &mr);
+    j["max_readers"] = mr;
+    j["MDB_NOTLS_reason"] = "always set: worker holds a write txn and its own read txn; stats thread takes short read txns";
     std::vector<int64_t> s;
     sample_stats(&s);
     j["page_size"] = s[0];
     j["os_page_size"] = static_cast<int64_t>(sysconf(_SC_PAGESIZE));
     j["sync_mechanism"] =
 #ifdef __APPLE__
-        durable_ ? "fcntl(F_FULLFSYNC) for data pages, then again for the meta page (2 per commit)"
+        durable_ ? "data pages: fcntl(F_FULLFSYNC); meta page: pwrite on an O_DSYNC fd, then fcntl(F_FULLFSYNC) "
+                   "(2 durable points, 2 F_FULLFSYNC per commit)"
                  : "none (MDB_NOSYNC)";
 #else
-        durable_ ? "fdatasync() for data pages, then again for the meta page (2 per commit); "
-                   "fsync() instead on ext3/ext4 with kernel < 3.6"
+        durable_ ? "data pages: fdatasync() (fsync() on ext3/ext4 with kernel < 3.6); "
+                   "meta page: pwrite on an O_DSYNC fd, no second fdatasync (2 durable points per commit)"
                  : "none (MDB_NOSYNC)";
 #endif
     j["cache"] = "OS page cache via mmap (no engine-managed cache)";
@@ -224,6 +238,7 @@ class LmdbEngine final : public Engine {
   MDB_cursor* cur_ = nullptr;
   unsigned int flags_ = 0;
   uint64_t map_size_ = 0;
+  unsigned int max_readers_ = 0;
   bool durable_ = true;
   std::string dir_;
 };
