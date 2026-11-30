@@ -44,6 +44,8 @@ This repo **collects raw logs only**. Analysis comes later and reads the saved f
 
 The harness and the monitor are independent processes with no bindings between them. They share only the wall clock: rows carry `epoch_ms`, and analysis joins on it.
 
+Learning docs: **`docs/`** (engines, metrics, systems concepts, codebase walkthrough).
+
 ## Layout
 
 ```
@@ -184,6 +186,8 @@ Repeats are shuffled within each repeat round with a fixed seed, so runs of one 
 - **The filesystem journal and metadata** are inside the device-level numbers. Use the same filesystem and mount options for every run.
 - **Read phases start right after the load** (and after `settle_before` when set), without a cache drop between phases. With `settle_before`, RocksDB reads see a fully compacted tree, which is its best case for reads; without it, they see compaction debt. Record which one you used.
 - **The RocksDB info LOG and OPTIONS files** add small writes to the data dir; they're included in device and process bytes.
+- **Closed-loop latency (coordinated omission).** The single worker issues the next op only after the previous one returns, so a stall is recorded as one slow op rather than as the many requests that would queue behind it at a fixed arrival rate. Tails are under-counted (`max` and the time series still show the stall). Comparisons between engines under the same loop are valid; "user-visible latency at X req/s" is not measured. See `docs/metrics.md` §3.4.
+- **Some RocksDB settings run at their defaults:** `max_bytes_for_level_multiplier` (10), `level0_slowdown_writes_trigger` (20), `level0_stop_writes_trigger` (36), `soft_`/`hard_pending_compaction_bytes_limit` (64/256 GiB), `num_levels` (7), and the skip-list memtable. These defaults were checked against the 11.13.2 headers, and the effective values are in `rocksdb_OPTIONS.ini` for every run, but they aren't keys in `configs/engines/rocksdb_leveled.json`.
 - **Clock resolution.** On Apple Silicon `steady_clock` ticks at about 41.7 ns, so sub-100 ns latencies are quantized.
 
 ## Unverified items (`TODO(verify)` in the code)
