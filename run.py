@@ -266,17 +266,21 @@ def run_one(r, idx, total, args, ctx):
         "harness_cmd": hcmd, "start_epoch_ms": now_ms(),
     }
 
-    with open(os.path.join(run_dir, "stdout.log"), "w") as so, open(os.path.join(run_dir, "stderr.log"), "w") as se:
+    with open(os.path.join(run_dir, "stdout.log"), "w") as so, open(os.path.join(run_dir, "stderr.log"), "w") as se, \
+            open(os.path.join(run_dir, "monitor_stdout.log"), "w") as mo:
         h = subprocess.Popen(hcmd, stdout=so, stderr=se)
-        hpid = find_bench_pid(h)
-        mpre = ["taskset", "-c", args.pin_monitor] if (args.pin_monitor and LINUX) else []
-        mcmd = mpre + [sys.executable, MONITOR, "--pid", str(hpid), "--data-dir", ctx["data_dir"], "--out", run_dir,
-                       "--interval", str(ctx["interval_s"])]
-        meta["monitor_cmd"] = mcmd
-        meta["harness_pid"] = hpid
-        mon = subprocess.Popen(mcmd, stdout=open(os.path.join(run_dir, "monitor_stdout.log"), "w"),
-                               stderr=subprocess.STDOUT)
+        mon = None
+        # Everything after the harness starts is inside this try: if pid lookup,
+        # the monitor launch or the baseline wait fails, the harness (parked at
+        # its start gate) is killed instead of being orphaned.
         try:
+            hpid = find_bench_pid(h)
+            mpre = ["taskset", "-c", args.pin_monitor] if (args.pin_monitor and LINUX) else []
+            mcmd = mpre + [sys.executable, MONITOR, "--pid", str(hpid), "--data-dir", ctx["data_dir"],
+                           "--out", run_dir, "--interval", str(ctx["interval_s"])]
+            meta["monitor_cmd"] = mcmd
+            meta["harness_pid"] = hpid
+            mon = subprocess.Popen(mcmd, stdout=mo, stderr=subprocess.STDOUT)
             wait_baseline(run_dir, mon)
             open(gate, "w").close()
             meta["gate_open_epoch_ms"] = now_ms()
@@ -293,7 +297,9 @@ def run_one(r, idx, total, args, ctx):
                 meta["timed_out"] = True
         except BaseException:
             h.kill()
-            mon.terminate()
+            h.wait()
+            if mon is not None:
+                mon.terminate()
             raise
         meta["harness_exit_code"] = rc
         meta["harness_end_epoch_ms"] = now_ms()
@@ -345,10 +351,15 @@ def probe(ctx, engines_sizes, args):
         os.makedirs(out)
         cp = os.path.join(out, "config.json")
         json.dump(cfg, open(cp, "w"))
-        subprocess.run([BENCH, "--engine", eng, "--config", cp, "--data-dir", ctx["data_dir"], "--out", out],
-                       capture_output=True)
-        s = load_json(os.path.join(out, "summary.json"))
+        pr = subprocess.run([BENCH, "--engine", eng, "--config", cp, "--data-dir", ctx["data_dir"], "--out", out],
+                            capture_output=True, text=True)
+        sp = os.path.join(out, "summary.json")
+        if pr.returncode != 0 or not os.path.exists(sp):
+            raise SystemExit(f"probe failed for ({eng}, {vs}) rc={pr.returncode}:\n{pr.stderr.strip()[-2000:]}")
+        s = load_json(sp)
         ph = {p["workload"]: p["ops"] / p["wall_s"] for p in s["phases"] if p["wall_s"] > 0}
+        if set(ph) != {"load", "update", "read-point"}:
+            raise SystemExit(f"probe for ({eng}, {vs}) produced incomplete phases {sorted(ph)}; status={s.get('status')}")
         rates[(eng, vs)] = ph
         shutil.rmtree(out, ignore_errors=True)
     wipe_data_dir(ctx["data_dir"])

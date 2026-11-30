@@ -95,9 +95,14 @@ class ValuePool {
   ValuePool(uint64_t seed, size_t value_size)
       : value_size_(value_size), bytes_(kPoolBase + value_size) {
     uint64_t s = seed ^ 0xA5A5A5A5DEADBEEFULL;
-    for (size_t i = 0; i + 8 <= bytes_.size(); i += 8) {
+    size_t i = 0;
+    for (; i + 8 <= bytes_.size(); i += 8) {
       uint64_t r = splitmix64_next(s);
       std::memcpy(&bytes_[i], &r, 8);
+    }
+    if (i < bytes_.size()) {  // value_size not a multiple of 8: fill the tail too
+      uint64_t r = splitmix64_next(s);
+      std::memcpy(&bytes_[i], &r, bytes_.size() - i);
     }
     windows_ = (bytes_.size() - value_size_) / 8 + 1;  // 8-byte aligned windows
   }

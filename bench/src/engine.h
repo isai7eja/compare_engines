@@ -2,6 +2,7 @@
 // engine-specific code lives only in the adapters (*_engine.cc).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,8 +64,14 @@ class Engine {
   virtual std::string version() const = 0;
 
   // Wait for background work (RocksDB flush + compaction). No-op for LMDB.
+  // Must return promptly (within ~1 s) once `stop` becomes true, so a
+  // SIGTERM from the orchestrator still gets a summary written.
   // Returns a short description of what happened.
-  virtual std::string settle(double timeout_s) { (void)timeout_s; return "noop"; }
+  virtual std::string settle(double timeout_s, const std::atomic<bool>& stop) {
+    (void)timeout_s;
+    (void)stop;
+    return "noop";
+  }
 
   // Copy any engine-written config artifacts (e.g. RocksDB OPTIONS file).
   virtual void save_artifacts(const std::string& out_dir) { (void)out_dir; }

@@ -74,6 +74,21 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+// Aligned forms (C++17): without these, over-aligned allocations bypass the
+// counter. posix_memalign memory is released with free(), so the aligned
+// deletes can share free() with the plain ones.
+void* operator new(std::size_t n, std::align_val_t al) {
+  if (t_in_timed) g_timed_allocs.fetch_add(1, std::memory_order_relaxed);
+  std::size_t a = std::max(static_cast<std::size_t>(al), sizeof(void*));
+  void* p = nullptr;
+  if (posix_memalign(&p, a, n ? n : 1) != 0) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t n, std::align_val_t al) { return ::operator new(n, al); }
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 
 namespace bench {
 namespace {
@@ -461,15 +476,23 @@ class Sampler {
     stop_ = false;
     th_ = std::thread([this] { loop(); });
   }
+  // Idempotent. Called on every exit path (normal end, exceptions via
+  // SamplerGuard, destructor) so the thread never outlives the histograms it
+  // writes into and a joinable std::thread is never destroyed (std::terminate).
   void stop() {
+    if (!th_.joinable()) return;
     {
       std::lock_guard<std::mutex> g(mu_);
       stop_ = true;
     }
     cv_.notify_all();
     th_.join();
+    op_total_ = commit_total_ = nullptr;
   }
+  ~Sampler() { stop(); }
   uint64_t late_wakeups() const { return late_; }
+  uint64_t sample_errors() const { return sample_errors_; }
+  const std::string& last_sample_error() const { return last_error_; }
 
  private:
   void loop() {
@@ -508,7 +531,16 @@ class Sampler {
     std::fflush(hcsv_);  // so a crash keeps every completed interval
 
     const int64_t t0 = mono_ns();
-    e_->sample_stats(&vals_);
+    // An exception escaping this thread would std::terminate the harness
+    // mid-run with no summary. Log the row as -1s instead and count it.
+    try {
+      e_->sample_stats(&vals_);
+    } catch (const std::exception& ex) {
+      ++sample_errors_;
+      last_error_ = ex.what();
+      vals_.assign(n_cols_, -1);
+    }
+    if (vals_.size() != n_cols_) vals_.resize(n_cols_, -1);
     const int64_t sample_us = (mono_ns() - t0) / 1000;
     std::fprintf(ecsv_, "%lld,%lld,%s", (long long)ems, (long long)mns, label_.c_str());
     for (int64_t v : vals_) std::fprintf(ecsv_, ",%lld", (long long)v);
@@ -528,7 +560,16 @@ class Sampler {
   std::condition_variable cv_;
   bool stop_ = false;
   uint64_t late_ = 0;
+  uint64_t sample_errors_ = 0;
+  std::string last_error_;
+  size_t n_cols_ = e_->stat_columns().size();
   std::vector<int64_t> vals_;
+};
+
+// Stops the sampler when a scope exits by any path, including exceptions.
+struct SamplerGuard {
+  Sampler& s;
+  ~SamplerGuard() { s.stop(); }
 };
 
 const char* kHarnessHeader =
@@ -564,6 +605,7 @@ PhaseResult run_phase(Engine* e, bool is_null, const Config& c, const PhaseSpec&
 
   const int64_t start_ems = epoch_ms();
   sampler.start(p.name, &op_total, &commit_total);
+  SamplerGuard sampler_guard{sampler};  // stops the thread even if the loop throws
   const auto t_start = SteadyClock::now();
   const auto deadline = p.duration_s > 0
                             ? t_start + std::chrono::nanoseconds(static_cast<int64_t>(p.duration_s * 1e9))
@@ -678,6 +720,8 @@ PhaseResult run_phase(Engine* e, bool is_null, const Config& c, const PhaseSpec&
   j["latency_hist_clamped"] = clamped;
   j["interrupted"] = interrupted;
   j["sampler_late_wakeups"] = sampler.late_wakeups();
+  j["engine_stats_sample_errors"] = sampler.sample_errors();
+  if (sampler.sample_errors()) j["engine_stats_last_error"] = sampler.last_sample_error();
   {
     std::ostringstream d, dp;
     d << std::hex << stream.digest();
@@ -903,9 +947,17 @@ int main(int argc, char** argv) {
         std::cout << "settle before " << p.name << " ..." << std::endl;
         const int64_t s0 = epoch_ms();
         sampler.start("settle:" + p.name, nullptr, nullptr);  // keep sampling engine stats
-        const std::string what = engine->settle(p.settle_timeout_s);
-        sampler.stop();
+        std::string what;
+        {
+          SamplerGuard g{sampler};
+          what = engine->settle(p.settle_timeout_s, g_stop_requested);
+        }
         settle = {{"start_epoch_ms", s0}, {"end_epoch_ms", epoch_ms()}, {"result", what}};
+        if (g_stop_requested.load()) {  // stopped during settle: don't start the phase
+          summary["interrupted_during_settle_before"] = p.name;
+          summary["settle_interrupted"] = settle;
+          break;
+        }
       }
       std::cout << "phase " << p.name << " start" << std::endl;
       PhaseResult r = run_phase(engine.get(), engine_name == "null", cfg, p, i, pool, cnt, op_rec, commit_rec,
@@ -917,11 +969,25 @@ int main(int argc, char** argv) {
       std::cout << "phase " << p.name << " done: ops=" << r.j["ops"] << " wall_s=" << r.j["wall_s"]
                 << " valid=" << r.valid << std::endl;
     }
+    // Close the engine and read the process I/O counters FIRST, before the
+    // harness copies artifacts (RocksDB LOG/OPTIONS can be many MB) or writes
+    // more output; otherwise those non-engine writes would inflate the
+    // process-level write amplification. The only harness output already
+    // inside this value is what the stats thread and summary.json wrote during
+    // the run; its size is recorded alongside so analysis can subtract it.
     std::fclose(hcsv);
     std::fclose(ecsv);
-    engine->save_artifacts(out.string());
     engine->close();
-    summary["process_io_at_exit"] = self_io_counters();
+    json io = self_io_counters();
+    uint64_t own = 0;
+    for (const auto& f : fs::directory_iterator(out))
+      if (f.is_regular_file() && f.path().filename() != "stdout.log" && f.path().filename() != "stderr.log")
+        own += f.file_size();
+    io["harness_output_bytes_in_out_dir_at_read"] = own;
+    io["note"] = "read after engine close, before artifact copies; includes harness CSV/summary writes "
+                 "(approx. harness_output_bytes_in_out_dir_at_read; summary.json rewrites make it a lower bound)";
+    summary["process_io_at_exit"] = io;
+    engine->save_artifacts(out.string());
     summary["status"] = g_stop_requested.load() ? "interrupted" : (all_valid ? "ok" : "invalid");
     summary["finished_epoch_ms"] = epoch_ms();
     write_json(out / "summary.json", summary);

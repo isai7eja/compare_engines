@@ -125,7 +125,7 @@ These are physical-disk counters (`disk0`), shared with the whole OS.
 
 Both platforms also log `cpu_user_s`, `cpu_system_s` (cumulative CPU seconds of the harness, all threads), `rss_bytes` (gauge) and `num_threads` (gauge).
 
-Rows stop when the harness exits. The exact counters at exit are in `summary.json` → `process_io_at_exit`, which is read after the engine is closed. **Use it as the final process-level value**, because the last monitor row can be up to one interval early.
+Rows stop when the harness exits. The exact counters at exit are in `summary.json` → `process_io_at_exit`, read right after the engine is closed and **before** the harness copies its artifacts (RocksDB LOG/OPTIONS). **Use it as the final process-level value**, because the last monitor row can be up to one interval early. It still includes the harness's own CSV and `summary.json` writes made during the run. Their approximate size is in `process_io_at_exit.harness_output_bytes_in_out_dir_at_read`, which is a lower bound because `summary.json` is rewritten after each phase. Subtract it when it isn't negligible compared with the engine's writes.
 
 ## `monitor_system.csv`
 
@@ -165,6 +165,7 @@ Each entry in `phases[]`:
 | `logical_bytes_written`, `logical_bytes_read`, `commits`, `not_found`, `gen_ns` | |
 | `op_latency`, `commit_latency` | count, min, mean (upper bound), p50/p90/p99/p99.9/p99.99, max |
 | `checks` | unexpected misses or hits, value-size mismatches, short scans; any non-zero value makes the phase invalid |
+| `engine_stats_sample_errors`, `engine_stats_last_error` | engine-stats samples that failed; their row is written with -1 values |
 | `timed_region_allocations` | operator-new calls inside the timed region (see README) |
 | `stream_digest` | identical across engines for the same seed and config |
 | `final_engine_stats` | |

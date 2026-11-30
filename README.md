@@ -44,6 +44,8 @@ This repo **collects raw logs only**. Analysis comes later and reads the saved f
 
 The harness and the monitor are independent processes with no bindings between them. They share only the wall clock: rows carry `epoch_ms`, and analysis joins on it.
 
+Learning docs: **`docs/`** (engines, metrics, systems concepts, codebase walkthrough).
+
 ## Layout
 
 ```
@@ -117,6 +119,7 @@ The harness also sets `stats_dump_period_sec=0` and `stats_persist_period_sec=0`
 | `no_readahead` | true (`MDB_NORDAHEAD` → `madvise(MADV_RANDOM)`) | readahead hurts random access on a larger-than-RAM dataset; matches `advise_random_on_open` |
 | `write_map` | false | dirty pages are written with `pwrite`, not msync'd from a writable mmap |
 | `no_meta_sync` | false; **refused** with `durable=true` | `MDB_NOMETASYNC` can lose the last commit |
+| `max_readers` | 16 (must be ≥ 4) | reader-table slots; the worker's read txn and the stats thread's need 2 |
 
 `MDB_NOTLS` is always set. It lets the worker hold a write txn while using its own read txn, and lets the stats thread take short read txns.
 
@@ -125,9 +128,9 @@ The harness also sets `stats_dump_period_sec=0` and `stats_persist_period_sec=0`
 | | RocksDB (`write_batch`, `durable=true`) | LMDB (`durable=true`) |
 |---|---|---|
 | Unit of commit | one `WriteBatch` of N puts → `Write(sync=true)` | one write txn of N puts → `mdb_txn_commit` |
-| Syncs per commit | 1 (WAL) | 2 (data pages, then meta page) |
-| Linux primitive | `fdatasync` | `fdatasync` (`fsync` on ext3/4 with kernel < 3.6) |
-| macOS primitive | `fcntl(F_FULLFSYNC)` (`HAVE_FULLFSYNC`, confirmed in the dylib) | `fcntl(F_FULLFSYNC)` (`MDB_FDATASYNC` under `__APPLE__`) |
+| Durable points per commit | 1 (WAL sync) | 2 (data pages, then meta page) |
+| Linux primitive | `fdatasync` | data pages: `fdatasync` (`fsync` on ext3/4 with kernel < 3.6); meta page: `pwrite` on a second fd opened `O_DSYNC`, with **no** second `fdatasync` |
+| macOS primitive | `fcntl(F_FULLFSYNC)` (`HAVE_FULLFSYNC`, confirmed in the dylib) | `fcntl(F_FULLFSYNC)` for data pages; meta page `pwrite` on the `O_DSYNC` fd followed by another `F_FULLFSYNC` |
 | `durable=false` | `Write(sync=false)` | `MDB_NOSYNC` |
 
 On macOS, plain `fsync()` does not flush the drive's cache. Both engines use `F_FULLFSYNC`, and so do the calibration and device-ceiling scripts, so the comparison is fair. `F_FULLFSYNC` is much slower than Linux `fdatasync` on NVMe, which is one more reason macOS numbers are pilot-only.
@@ -164,7 +167,7 @@ Repeats are shuffled within each repeat round with a fixed seed, so runs of one 
 
 - **Timed loop.** Keys and values are generated in chunks outside the per-op timer. No printing, file I/O, string building or RNG happens inside it; the stats thread does all output. With the null engine, the loop makes **0** `operator new` calls (`timed_region_allocations`). With RocksDB the counter also sees engine-internal allocations, about 1.5 per Get and 10 per Scan. With LMDB it reads 0 only because LMDB allocates with `malloc`, which this counter doesn't see, so that 0 is **not** proof that LMDB doesn't allocate. Generator time is reported as `gen_ns`; it was ≤1.3% of load wall time in the pilots.
 - **Same op stream.** The same seed gives the same per-phase `stream_digest` for every engine (checked in pilots).
-- **Equal durability.** Both engines use the same N and the same `durable` flag, and every run logs its sync mechanism. LMDB still does 2 syncs per commit against RocksDB's 1. That's inherent to the engines, and it's part of what's being measured.
+- **Equal durability.** Both engines use the same N and the same `durable` flag, and every run logs its sync mechanism. LMDB still has 2 durable points per commit against RocksDB's 1. That's inherent to the engines, and it's part of what's being measured.
 - **Start gate.** The harness does no I/O, including opening the engine, until the monitor's baseline sample exists. Without the gate, calibration showed the monitor missing about 70% of a 1 GiB write.
 - **Steady state, not burst.** Final update phases run 30 minutes. Analysis must pick the steady-state window explicitly (see the data dictionary).
 - **Dataset larger than usable RAM.** `--mem-limit` caps memory through a cgroup, and the dataset is 2× that limit. `check_run.py` warns when this doesn't hold. Pilots deliberately don't satisfy it.
@@ -183,6 +186,8 @@ Repeats are shuffled within each repeat round with a fixed seed, so runs of one 
 - **The filesystem journal and metadata** are inside the device-level numbers. Use the same filesystem and mount options for every run.
 - **Read phases start right after the load** (and after `settle_before` when set), without a cache drop between phases. With `settle_before`, RocksDB reads see a fully compacted tree, which is its best case for reads; without it, they see compaction debt. Record which one you used.
 - **The RocksDB info LOG and OPTIONS files** add small writes to the data dir; they're included in device and process bytes.
+- **Closed-loop latency (coordinated omission).** The single worker issues the next op only after the previous one returns, so a stall is recorded as one slow op rather than as the many requests that would queue behind it at a fixed arrival rate. Tails are under-counted (`max` and the time series still show the stall). Comparisons between engines under the same loop are valid; "user-visible latency at X req/s" is not measured. See `docs/metrics.md` §3.4.
+- **Some RocksDB settings run at their defaults:** `max_bytes_for_level_multiplier` (10), `level0_slowdown_writes_trigger` (20), `level0_stop_writes_trigger` (36), `soft_`/`hard_pending_compaction_bytes_limit` (64/256 GiB), `num_levels` (7), and the skip-list memtable. These defaults were checked against the 11.13.2 headers, and the effective values are in `rocksdb_OPTIONS.ini` for every run, but they aren't keys in `configs/engines/rocksdb_leveled.json`.
 - **Clock resolution.** On Apple Silicon `steady_clock` ticks at about 41.7 ns, so sub-100 ns latencies are quantized.
 
 ## Unverified items (`TODO(verify)` in the code)
