@@ -1,0 +1,6 @@
+results/
+data/
+.venv/
+bench/build/
+__pycache__/
+*.pyc

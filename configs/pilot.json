@@ -1,0 +1,48 @@
+{
+  "name": "pilot",
+  "comment": "Tiny datasets, ~1 minute runs, macOS-safe. Exercises every workload and ablation code path. Pilot numbers never go in the blog.",
+  "final": false,
+  "data_dir": "data",
+  "interval_s": 1.0,
+  "tail_s": 3,
+  "max_run_s": 600,
+  "engine_option_files": {
+    "rocksdb": "configs/engines/rocksdb_leveled.json",
+    "lmdb": "configs/engines/lmdb_default.json"
+  },
+  "sync": {"sync_every_n_ops": 1000, "durable": true},
+  "base": {
+    "key_size": 16,
+    "seed": 42,
+    "threads": 1,
+    "interval_ms": 1000
+  },
+  "workloads": {
+    "write-only": [
+      {"workload": "load"},
+      {"workload": "update", "duration_s": 15}
+    ],
+    "read-suite": [
+      {"workload": "load"},
+      {"workload": "read-point", "duration_s": 8, "missing_ratio": 0.1, "settle_before": true, "settle_timeout_s": 120},
+      {"workload": "read-range", "range_scan_len": 100, "duration_s": 8},
+      {"workload": "read-range", "range_scan_len": 1000, "duration_s": 8},
+      {"workload": "mixed", "read_write_ratio": 0.9, "duration_s": 8}
+    ]
+  },
+  "entries": [
+    {"id": "t1-write-100B-random", "group": "tier1", "engines": ["rocksdb", "lmdb"], "workload": "write-only",
+     "value_size": 100, "key_pattern": "random", "num_records": 200000, "repeats": 1},
+    {"id": "t1-write-10KB-sequential", "group": "tier1", "engines": ["rocksdb", "lmdb"], "workload": "write-only",
+     "value_size": 10240, "key_pattern": "sequential", "num_records": 5000, "repeats": 1},
+    {"id": "t2-read-1KB-random", "group": "tier2", "engines": ["rocksdb", "lmdb"], "workload": "read-suite",
+     "value_size": 1024, "key_pattern": "random", "num_records": 50000, "repeats": 1},
+    {"id": "t3-universal-10KB-random", "group": "tier3", "engine": "rocksdb", "workload": "write-only",
+     "value_size": 10240, "key_pattern": "random", "num_records": 5000, "repeats": 1,
+     "engine_options": {"rocksdb": {"compaction_style": "universal"}}},
+    {"id": "t3-blob-10KB-random", "group": "tier3", "engine": "rocksdb", "workload": "write-only",
+     "value_size": 10240, "key_pattern": "random", "num_records": 5000, "repeats": 1,
+     "engine_options": {"rocksdb": {"enable_blob_files": true, "min_blob_size": 4096,
+                                    "enable_blob_garbage_collection": true}}}
+  ]
+}

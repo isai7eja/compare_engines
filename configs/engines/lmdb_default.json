@@ -1,0 +1,6 @@
+{
+  "map_size_bytes": 1099511627776,
+  "no_readahead": true,
+  "write_map": false,
+  "no_meta_sync": false
+}
